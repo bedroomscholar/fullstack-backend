@@ -1,24 +1,20 @@
+require("dotenv").config();
+
 const express = require("express");
 const morgan = require("morgan");
- 
+const pool = require("./db");
+
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json());
 app.use(morgan("dev"));
 
-/*function simpleLogger(req, res, next) {
-  console.log(req.method, req.originalUrl);
-  next();
-}
-app.use(simpleLogger);*/
+// The API calls the field "year", the table calls it "release_year".
+const MOVIE_COLUMNS = "id, title, release_year AS year, genre";
 
-// in-memory data
-let movies = [
-  { id: 1, title: "Inception", year: 2010, genre: "Sci-Fi" },
-  { id: 2, title: "The Matrix", year: 1999, genre: "Sci-Fi" },
-  { id: 3, title: "Parasite", year: 2019, genre: "Thriller" },
-];
+// Largest value a PostgreSQL INTEGER column can hold.
+const MAX_INT = 2147483647;
 
 function validateMovie(body, partial = false) {
   const errors = [];
@@ -78,8 +74,38 @@ function sendMovieNotFound(res) {
   });
 }
 
-// GET /movies: return all
-app.get("/movies", (req, res) => {
+function sendInvalidId(res) {
+  return res.status(400).json({
+    error: {
+      code: "INVALID_ID",
+      message: "Movie id must be a positive integer",
+    },
+  });
+}
+
+// Returns the id as a number, or null when the URL part is not a valid id.
+function parseId(value) {
+  if (!/^\d+$/.test(value)) return null;
+  const id = Number(value);
+  if (id < 1 || id > MAX_INT) return null;
+  return id;
+}
+
+// GET /health/database: proves that Express can run SQL
+app.get("/health/database", async (req, res, next) => {
+  try {
+    const result = await pool.query("SELECT NOW() AS database_time");
+    res.json({
+      status: "ok",
+      databaseTime: result.rows[0].database_time,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET /movies: return all, with optional filters and sorting
+app.get("/movies", async (req, res, next) => {
   const { genre, minYear, sort } = req.query;
   const errors = [];
 
@@ -93,15 +119,24 @@ app.get("/movies", (req, res) => {
     if (
       typeof minYear !== "string" ||
       minYear.trim() === "" ||
-      !Number.isInteger(minYearNumber)
+      !Number.isInteger(minYearNumber) ||
+      Math.abs(minYearNumber) > MAX_INT
     ) {
       errors.push("minYear must be an integer");
     }
   }
 
-  const allowedSorts = ["year", "title"];
-  if (sort !== undefined && !allowedSorts.includes(sort)) {
-    errors.push("sort must be one of: year, title");
+  // Allow-list: the client picks a key, the server decides the column name.
+  const sortColumns = {
+    id: "id",
+    year: "release_year",
+    title: "title",
+  };
+  if (
+    sort !== undefined &&
+    (typeof sort !== "string" || !Object.hasOwn(sortColumns, sort))
+  ) {
+    errors.push("sort must be one of: id, year, title");
   }
 
   if (errors.length > 0) {
@@ -114,95 +149,167 @@ app.get("/movies", (req, res) => {
     });
   }
 
-  // Work on a copy so the original array order never changes
-  let result = [...movies];
+  const conditions = [];
+  const values = [];
 
   if (genre !== undefined) {
-    result = result.filter(
-      (m) => m.genre.toLowerCase() === genre.toLowerCase()
-    );
+    values.push(genre);
+    conditions.push(`LOWER(genre) = LOWER($${values.length})`);
   }
   if (minYear !== undefined) {
-    result = result.filter((m) => m.year >= minYearNumber);
-  }
-  if (sort === "year") {
-    result.sort((a, b) => a.year - b.year);
-  } else if (sort === "title") {
-    result.sort((a, b) => a.title.localeCompare(b.title));
+    values.push(minYearNumber);
+    conditions.push(`release_year >= $${values.length}`);
   }
 
-  res.status(200).json(result);
+  const where =
+    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const orderBy = sortColumns[sort ?? "id"];
+
+  try {
+    const result = await pool.query(
+      `SELECT ${MOVIE_COLUMNS}
+       FROM movies
+       ${where}
+       ORDER BY ${orderBy}, id`,
+      values
+    );
+    res.status(200).json(result.rows);
+  } catch (error) {
+    next(error);
+  }
 });
 
-// GET /movies/:id：return single
-app.get("/movies/:id", (req, res) => {
-  const movie = movies.find((m) => m.id === Number(req.params.id));
-  if (!movie) return sendMovieNotFound(res);
-  res.status(200).json(movie);
+// GET /movies/:id: return one
+app.get("/movies/:id", async (req, res, next) => {
+  const id = parseId(req.params.id);
+  if (id === null) return sendInvalidId(res);
+
+  try {
+    const result = await pool.query(
+      `SELECT ${MOVIE_COLUMNS}
+       FROM movies
+       WHERE id = $1`,
+      [id]
+    );
+    if (result.rows.length === 0) return sendMovieNotFound(res);
+    res.status(200).json(result.rows[0]);
+  } catch (error) {
+    next(error);
+  }
 });
 
-// POST /movies: new add
-app.post("/movies", (req, res) => {
+// POST /movies: create
+app.post("/movies", async (req, res, next) => {
   const body = req.body ?? {};
   const errors = validateMovie(body, false);
   if (errors.length > 0) return sendValidationError(res, errors);
 
-  const newId =
-    movies.length > 0 ? Math.max(...movies.map((m) => m.id)) + 1 : 1;
-  const newMovie = {
-    id: newId,
-    title: body.title,
-    year: body.year,
-    genre: body.genre,
-  };
-
-  movies.push(newMovie);
-  res.status(201).json(newMovie);
+  try {
+    const result = await pool.query(
+      `INSERT INTO movies (title, genre, release_year)
+       VALUES ($1, $2, $3)
+       RETURNING ${MOVIE_COLUMNS}`,
+      [body.title, body.genre, body.year]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.put("/movies/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const index = movies.findIndex((m) => m.id === id);
-  if (index === -1) return sendMovieNotFound(res);
+// PUT /movies/:id: full replacement
+app.put("/movies/:id", async (req, res, next) => {
+  const id = parseId(req.params.id);
+  if (id === null) return sendInvalidId(res);
 
   const body = req.body ?? {};
   const errors = validateMovie(body, false);
   if (errors.length > 0) return sendValidationError(res, errors);
 
-  const replacedMovie = {
-    id,
-    title: body.title,
-    year: body.year,
-    genre: body.genre,
-  };
-  movies[index] = replacedMovie;
-  res.status(200).json(replacedMovie);
+  try {
+    const result = await pool.query(
+      `UPDATE movies
+       SET title = $1, genre = $2, release_year = $3
+       WHERE id = $4
+       RETURNING ${MOVIE_COLUMNS}`,
+      [body.title, body.genre, body.year, id]
+    );
+    if (result.rows.length === 0) return sendMovieNotFound(res);
+    res.status(200).json(result.rows[0]);
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.patch("/movies/:id", (req, res) => {
-  const movie = movies.find((m) => m.id === Number(req.params.id));
-  if (!movie) return sendMovieNotFound(res);
+// PATCH /movies/:id: partial update
+app.patch("/movies/:id", async (req, res, next) => {
+  const id = parseId(req.params.id);
+  if (id === null) return sendInvalidId(res);
 
   const body = req.body ?? {};
   const errors = validateMovie(body, true);
   if (errors.length > 0) return sendValidationError(res, errors);
 
-  if (body.title !== undefined) movie.title = body.title;
-  if (body.year !== undefined) movie.year = body.year;
-  if (body.genre !== undefined) movie.genre = body.genre;
+  // Allow-list: API field name on the left, table column name on the right.
+  const allowedFields = {
+    title: "title",
+    genre: "genre",
+    year: "release_year",
+  };
 
-  res.status(200).json(movie);
+  const setClauses = [];
+  const values = [];
+
+  for (const [field, column] of Object.entries(allowedFields)) {
+    if (body[field] !== undefined) {
+      values.push(body[field]);
+      setClauses.push(`${column} = $${values.length}`);
+    }
+  }
+
+  if (setClauses.length === 0) {
+    return sendValidationError(res, [
+      "body must contain at least one of: title, genre, year",
+    ]);
+  }
+
+  values.push(id);
+
+  try {
+    const result = await pool.query(
+      `UPDATE movies
+       SET ${setClauses.join(", ")}
+       WHERE id = $${values.length}
+       RETURNING ${MOVIE_COLUMNS}`,
+      values
+    );
+    if (result.rows.length === 0) return sendMovieNotFound(res);
+    res.status(200).json(result.rows[0]);
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.delete("/movies/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const exists = movies.some((m) => m.id === id);
-  if (!exists) return sendMovieNotFound(res);
+// DELETE /movies/:id
+app.delete("/movies/:id", async (req, res, next) => {
+  const id = parseId(req.params.id);
+  if (id === null) return sendInvalidId(res);
 
-  movies = movies.filter((m) => m.id !== id);
-  res.status(204).send();
+  try {
+    const result = await pool.query(
+      `DELETE FROM movies
+       WHERE id = $1
+       RETURNING id`,
+      [id]
+    );
+    if (result.rows.length === 0) return sendMovieNotFound(res);
+    res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
 });
 
+// Unknown route
 app.use((req, res) => {
   res.status(404).json({
     error: {
@@ -212,7 +319,27 @@ app.use((req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
+// Central error middleware: must have 4 parameters and come last
+app.use((err, req, res, next) => {
+  if (err.type === "entity.parse.failed") {
+    return res.status(400).json({
+      error: {
+        code: "INVALID_JSON",
+        message: "Request body is not valid JSON",
+      },
+    });
+  }
+
+  console.error(err);
+  res.status(500).json({
+    error: {
+      code: "INTERNAL_ERROR",
+      message: "Something went wrong on the server",
+    },
+  });
 });
 
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Server running at http://localhost:${PORT}`);
+});
