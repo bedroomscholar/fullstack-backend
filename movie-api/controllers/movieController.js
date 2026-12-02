@@ -3,54 +3,6 @@ import * as Movie from "../models/movieModel.js";
 // Largest value a PostgreSQL INTEGER column can hold.
 const MAX_INT = 2147483647;
 
-function validateMovie(body, partial = false) {
-  const errors = [];
-  const maximumYear = new Date().getFullYear() + 5;
-
-  if (!partial && body.title === undefined) {
-    errors.push("title is required");
-  }
-  if (
-    body.title !== undefined &&
-    (typeof body.title !== "string" || body.title.trim().length === 0)
-  ) {
-    errors.push("title must be a non-empty string");
-  }
-
-  if (!partial && body.year === undefined) {
-    errors.push("year is required");
-  }
-  if (
-    body.year !== undefined &&
-    (!Number.isInteger(body.year) ||
-      body.year < 1888 ||
-      body.year > maximumYear)
-  ) {
-    errors.push(`year must be an integer between 1888 and ${maximumYear}`);
-  }
-
-  if (!partial && body.genre === undefined) {
-    errors.push("genre is required");
-  }
-  if (
-    body.genre !== undefined &&
-    (typeof body.genre !== "string" || body.genre.trim().length === 0)
-  ) {
-    errors.push("genre must be a non-empty string");
-  }
-
-  return errors;
-}
-
-function sendValidationError(res, details) {
-  return res.status(400).json({
-    error: {
-      code: "VALIDATION_ERROR",
-      message: "Movie data is invalid",
-      details,
-    },
-  });
-}
 
 function sendMovieNotFound(res) {
   return res.status(404).json({
@@ -111,43 +63,23 @@ export async function getMovieById(req, res) {
   res.status(200).json(movie);
 }
 
+
 // POST /movies: create
 export async function addMovie(req, res) {
-  const body = req.body ?? {};
-  const errors = validateMovie(body, false);
-  if (errors.length > 0) return sendValidationError(res, errors);
-
-  const movie = await Movie.create(body);
+  const movie = await Movie.create(req.body);
   res.status(201).location(`${req.baseUrl}/${movie.id}`).json(movie);
 }
 
 // PUT /movies/:id: full replacement
 export async function replaceMovie(req, res) {
-  const body = req.body ?? {};
-  const errors = validateMovie(body, false);
-  if (errors.length > 0) return sendValidationError(res, errors);
-
-  const movie = await Movie.replace(res.locals.movieId, body);
+  const movie = await Movie.replace(res.locals.movieId, req.body);
   if (!movie) return sendMovieNotFound(res);
   res.status(200).json(movie);
 }
 
 // PATCH /movies/:id: partial update
 export async function updateMovie(req, res) {
-  const body = req.body ?? {};
-  const errors = validateMovie(body, true);
-  if (errors.length > 0) return sendValidationError(res, errors);
-
-  const hasKnownField = ["title", "genre", "year"].some(
-    (field) => body[field] !== undefined
-  );
-  if (!hasKnownField) {
-    return sendValidationError(res, [
-      "body must contain at least one of: title, genre, year",
-    ]);
-  }
-
-  const movie = await Movie.update(res.locals.movieId, body);
+  const movie = await Movie.update(res.locals.movieId, req.body);
   if (!movie) return sendMovieNotFound(res);
   res.status(200).json(movie);
 }
